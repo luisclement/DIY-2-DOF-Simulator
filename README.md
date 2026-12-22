@@ -56,6 +56,7 @@ This repository contains the documentation and design decisions for a high-perfo
 ## 5. Software Control
 * **Controller:** **Arduino Uno**[cite: 203].
 * **Motor Drivers:** Two **IBT_2 (BTS7960)** boards[cite: 203].
+* **Firmware:** [`SMC3.ino`](SMC3.ino) version 1.11, see the [release notes](SMC3_v1.11_Release_Notes.md). Older versions are in [`archive`](archive).
 * **Logic:** The Arduino runs firmware (like SMC3) to receive telemetry from the PC and translate it into PWM signals for the IBT_2 drivers[cite: 203]. [cite_start]This setup allows for fine-tuning the "PID" (Proportional-Integral-Derivative) to ensure the seat moves smoothly without overshooting its target[cite: 203].
 
 ## 5.a Software Stack & Integration
@@ -140,7 +141,9 @@ A motion simulator is a high-current environment. Following this wiring schema e
 | **PSU (-) GND** | IBT_2 (B-) | 12 AWG | Common Ground |
 | **IBT_2 (B+/B-)** | **Capacitor** | Pre-soldered | **10,000uF 63V** (Across Terminals) |
 | **IBT_2 (M+/M-)** | **Motor** | 12 AWG | **XT90/XT60 Connectors** |
-| **Arduino Pin 8/9** | IBT_2 (L/R_PWM) | Dupont | PWM Control Signals |
+| **Arduino Pin 9** (motor 1) / **10** (motor 2) | IBT_2 PWM input | Dupont | PWM signal |
+| **Arduino Pin 2** (motor 1) / **4** (motor 2) | IBT_2 other PWM input | Dupont | Direction signal |
+| **Arduino Pin 3** (motor 1) / **5** (motor 2) | IBT_2 R_EN + L_EN (joined) | Dupont | Enable. Pin 8 is a test output: leave it unconnected |
 | **Potentiometer** | Arduino (A0/A1) | Shielded | Feedback Loop |
 
 ### 3. Critical Component: The Capacitor "Buffer"
@@ -240,15 +243,15 @@ These profiles are specifically tuned for a **Full-Frame Rig (~130kg)** utilizin
 | **Kp** | 150 | Reduced gain to prevent violent initial jerks. |
 | **Ki** | 0 | Integral gain - always 0 for motion sims. |
 | **Kd** | 30 | Damping to handle frame inertia. |
-| **Ks** | 0 | Static friction - keep at 0 for now. |
+| **Ks** | 0 | Kd is updated every Ks PID cycles (0 or 1 = every cycle). Not a friction setting. |
 | **LPF** | 0 | Low Pass Filter - keep at 0 for tuning. |
 | **Deadzone** | 8 | High value to ignore play in hand-filed keyways. |
 | **PWMmin** | 0 | Minimum power - 0 for silent idle during testing. |
 | **PWMmax** | 80 | Safety ceiling (approx. 30% total power). |
-| **PWMrev** | 50 | Softens the impact of direction changes. |
-| **Fpwm** | 35kHz | High-frequency silent switching. |
-| **Max Limits**| 200 | Safety "virtual wall" (Adjust to 100 if using 0-100 scale). |
-| **Clip Input**| 255 | Full target range visibility. |
+| **PWMrev** | 50 | Braking power used near and beyond Clip Input. 0 switches it off. |
+| **Fpwm** | 20kHz | Silent, and within the 25 kHz maximum of the BTS7960. |
+| **Max Limits**| 200 | Safety stop position, as a distance from both ends of the range. Higher = less travel. |
+| **Clip Input**| 255 | Shortest travel. Must be higher than Max Limits. |
 
 ---
 
@@ -260,15 +263,15 @@ These profiles are specifically tuned for a **Full-Frame Rig (~130kg)** utilizin
 | **Kp** | 420 | High torque for rapid VR weight-transfer cues. |
 | **Ki** | 0 | Remains at 0 to avoid telemetry lag. |
 | **Kd** | 60 | High damping to stop the 130kg mass from oscillating. |
-| **Ks** | 0 | Static friction - leave at 0 unless "sticking" occurs. |
+| **Ks** | 0 | Kd is updated every Ks PID cycles. A higher Ks also makes Kd act more strongly. |
 | **LPF** | 0 | Filter - typically handled by SimTools instead. |
 | **Deadzone** | 3 | Tightens response; requires zero mechanical slop. |
 | **PWMmin** | 15 | Overcomes motor friction for micro-vibrations/road rumble. |
 | **PWMmax** | 255 | Full 24V power capability for high-G maneuvers. |
-| **PWMrev** | 100 | Sharp reversal for gear-shift "thumps." |
-| **Fpwm** | 35kHz | Silent operation. |
-| **Max Limits**| 255 | Maximum utilization of physical range. |
-| **Clip Input**| 255 | Maximum signal resolution. |
+| **PWMrev** | 100 | Braking power used near and beyond Clip Input. No effect on normal reversals. |
+| **Fpwm** | 20kHz | Silent, and within the 25 kHz maximum of the BTS7960. |
+| **Max Limits**| measure | Must stop the motor before the lever reaches the frame (see section 9). |
+| **Clip Input**| measure | Higher than Max Limits. A higher value means less travel. |
 
 > **Note:** If the rig exhibits "hunting" (shaking at rest), increase the **Deadzone** or **Kd**. If the motors get hot while sitting still, the rig is likely out of balance on the U-joint.
 
@@ -286,7 +289,7 @@ Optimized for high-fidelity VR telemetry and rapid weight transfer.
 * **Note:** High Kd is required to dampen the inertial moment of the 4080 frame. If the rig vibrates at rest, increase Deadzone to compensate for mechanical backlash in the hand-filed motor-shaft interface.
 
 ### 3. PWM Frequency
-* **Fpwm:** 35kHz (Silent Operation). Setting lower than 20kHz may result in audible motor whine and reduced feedback resolution.
+* **Fpwm:** 20kHz (silent operation). The BTS7960 on the IBT_2 is rated for up to 25 kHz. Below 20kHz the motors may whine.
 
 ### 8. My docummnted final values
 
@@ -295,14 +298,34 @@ PWMmax = 255: This is "Full Beast Mode." It means the Arduino is allowed to send
 
 Kp = 420: This is very high gain. On a light seat-mover, it's fine. On a heavy Full-Frame rig, this might cause "Oscillation" (the whole rig shaking violently because it's trying to be too precise with a heavy weight).
 
-Max Limits = 255 / Clip Input = 255: Earlier you mentioned these stopped at 100, but your screenshot shows 255. If you can set them to 255, do it. It gives the software the most "room" to breathe.
+Max Limits / Clip Input: both are distances from the two ends of the range, so 255 gives the LEAST travel, not the most. Measure them on the rig (see section 9).
 
-Fpwm = 35kHz: This is excellent. It keeps the motor noise above the range of human hearing, so you won't hear a high-pitched "ringing" from the motors.
+Fpwm = 20kHz: already above human hearing, and within the 25 kHz maximum of the BTS7960. 35kHz works but heats the drivers more.
 
 ### * My current working SMC3 profile:
 Latest as of 20260419:
 <img width="747" height="449" alt="image" src="https://github.com/user-attachments/assets/ce430350-07de-41cc-881a-2874d71d43c3" />
 
+Values set on 2026-12-22 with firmware 1.10 (they stay in the Arduino when 1.11 is loaded):
+
+| Parameter | Motor 1 | Motor 2 |
+| :--- | :--- | :--- |
+| **Kp / Ki / Kd / Ks** | 144 / 3 / 13 / 20 | 144 / 3 / 13 / 20 |
+| **PWMmin / PWMmax / PWMrev** | 20 / 194 / 164 | 20 / 194 / 164 |
+| **Max Limits** | 166 | 144 |
+| **Clip Input** | 219 | 228 |
+| **Deadzone** | 1 | 1 |
+| **Fpwm** | 25kHz | 25kHz |
+
+### 9. Setting Max Limits and Clip Input for your frame
+
+1. Switch the 24V off. Open the SMC3 Utility and select the motor.
+2. Move the lever by hand to just before it touches the frame, in both directions, and watch the green line.
+3. Raise **Max Limits** until the red line is just inside the green line at the closer stop. The same value is used at both ends.
+4. Set **Clip Input** higher than Max Limits, with some room between the orange and red lines.
+5. Check that the rest position is between the red lines. If it is not, the motors stop as soon as they are switched on.
+6. Repeat for the other motor, then press **Save**.
+7. Moving the levers by hand can trigger the safety stop ("L" LED on). Press reset on the Arduino before you switch the 24V back on.
 
 ## XII. Power & Kinematics Analysis
 
@@ -328,7 +351,7 @@ The system utilizes a "Horizontal Neutral" configuration to optimize motor torqu
 By centering at 0°, the lever operates in the "Torque Peak" zone. This minimizes current draw on the IBT_2 drivers and reduces heat soak in the 350W motor windings when maintaining static pitch (e.g., long uphill climbs in Assetto Corsa).
 
 ### 3. Safety Buffers
-Mechanical hard-stops are located at -46° and +60°. Software limits in SMC3 (Max Limits) are set to 20° below/above horizontal, providing a 26° "Crush Zone" to protect the 4080 frame and rod ends from collision during accidental runaway scenarios.
+Mechanical hard-stops are located at -46° and +60°. The working range of about ±20° comes from the SimTools output and from Clip Input in SMC3. Max Limits is the last safety stop: measure it on the rig so that it trips before the hard-stops (section XI.9).
 
 ## XIV. Sim Tools: Software Commissioning: The 100% Summation Rule
 
@@ -382,10 +405,10 @@ wall hits in ACC) by mitigating Back-EMF voltage spikes and over-current scenari
 | Parameter | Value | Logic |
 | :--- | :--- | :--- |
 | **Kp** | 200 | Softens the power curve to prevent digital "snapping." |
-| **Ks** | 40 | Reduces the initial mechanical "jolt" on direction change. |
+| **Ks** | 40 | Kd is updated every 40 PID cycles, which makes Kd act more strongly. |
 | **Kd** | 25 | Maintained for stability against oscillation. |
 | **PWMmax** | 140 | Capped current to protect IBT_2 from 150kg stall loads. |
-| **PWMrev** | 50 | **CRITICAL:** Limits power during reversals to stop voltage spikes. |
+| **PWMrev** | 50 | Braking power near and beyond Clip Input only. Normal reversals are softened by the firmware itself since version 1.10. |
 | **Deadzone**| 2 | Keeps motors/drivers cool during idle/center. |
 | **Fpwm** | 20kHz | Optimized for thermal efficiency over 35kHz silence. |
 
@@ -413,15 +436,15 @@ wall hits in ACC) by mitigating Back-EMF voltage spikes and over-current scenari
 ---
 
 ## 4. Hardware Health Audit (The $24V$ Rule)
-* **Healthy Motor Resistance:** $2.5\Omega$ to $3.5\Omega$ (Stall current ~9.6A).
-* **Damaged Motor Warning:** Resistance $< 1.5\Omega$ indicates internal shorting/melted insulation. 
-* **Critical Hazard:** $0.4\Omega$ motors are incompatible with IBT_2 drivers (Stall current 60A).
+* **Healthy Motor Resistance:** about $0.4\Omega$ or less for a 24V 350W motor. A motor can deliver at most $V^2/4R$, so $2.5\Omega$ would give only 58W.
+* **How to judge a motor:** compare both motors with each other. A clear difference points to worn brushes, a bad connection or a shorted winding. Multimeter leads add a few tenths of an ohm.
+* **Stall current:** $24V / 0.4\Omega = 60A$, more than one IBT_2 can supply. Keep PWMmax capped and never hold a motor against a stop.
 
 ---
 
 ## Technical Note: The "Wall Hit" Event
 Failures during high-G crashes are caused by the motor acting as a generator. 
-The combination of `PWMrev: 50` (Software), `TVS Diode` (Clamping), and `Capacitor` 
+The combination of firmware 1.11 (braking before Clip Input, gradual reversals), `TVS Diode` (Clamping), and `Capacitor` 
 (Buffering) creates a three-stage electrical "crumple zone."
 
 

@@ -1,1299 +1,1000 @@
 //****************************************************************************************************************
 //
-// SMC3.ino is a basic Motor PID driver designed for motion simulators with upto 3 motors (written for Arduino UNO R3).
+//  SMC3 - 3DOF motor PID driver for motion simulators (Arduino UNO R3 + IBT-2 / BTS7960 H-bridges)
 //
-// Original version by @RufusDufus, published at https://www.xsimulator.net/community/threads/smc3-arduino-3dof-motor-driver-and-windows-utilities.4957.
+//  Version 1.11 - Luis Clement, 2DOF platform mover, 130 kg rig  (https://github.com/luisclement/DIY-2-DOF-Simulator)
 //
-// This version Copyright (C) 2023 Klaus Schmidinger <Klaus.Schmidinger@tvdr.de>
+//  Based on the original SMC3.ino by RufusDufus
+//  (https://www.xsimulator.net/community/threads/smc3-arduino-3dof-motor-driver-and-windows-utilities.4957)
 //
-// REVISED VERSION FOR LUIS (130kg Rig / Sequential 10s Soft Start / MODE2)
+//  Same pins, same serial commands and same EEPROM layout as the previous 1.00 version, so the SMC3 Utility,
+//  SimTools and the settings already saved in the Arduino keep working. The SMC3 Utility shows "ver 1.11" once
+//  this version is loaded.
 //
-// Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation
-// files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy,
-// modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software
-// is furnished to do so, subject to the following conditions:
+//  1.11, after the first test on the rig:
+//   - No more vibration near Clip Input: the early braking reacted to pot noise.
+//   - Quieter holding and slow movements: PWMmin fades in over the first few positions instead of switching on.
+//   - Each motor has its own soft start, so choosing another motor in the SMC3 Utility no longer makes it jump.
 //
-// The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
-//
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES
-// OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
-// LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-// IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+//  What is different from 1.00:
+//   - Kd now works on motor 2 (it was always zero before). All motors share the same code.
+//   - Real soft start: from the rest position the rig blends into the game motion over SOFT_START_MS.
+//   - Soft park: if the data stops for PARK_DELAY_MS the rig returns slowly to its rest position.
+//   - Clip Input: the motors brake before reaching it, so a heavy rig no longer swings far past it.
+//   - Safety stop: a motor past Max Limits, a broken pot wire or a blocked motor stops ALL motors and brakes them.
+//   - Reversals: the opposite drive builds up over a few milliseconds instead of being applied at once.
+//   - Watchdog: if the program ever hangs, the Arduino restarts and soft starts again.
+//   - Pots are averaged over 4 readings, and the PID runs faster (about 3300 cycles per second instead of 3000).
+//   - Saving settings no longer pauses motor control.
 //
 //****************************************************************************************************************
-
-// Set to MODE1 for use with a typical H-Bride that requires PWM and 1 or 2 direction inputs
-// Set to MODE2 for a 43A "Chinese" IBT-2 H-Bridge from e-bay or equiv
-
-#define MODE2
-
-// Enable the following line to build a version that is compatible with DOFReality hardware.
-
-//#define DOFR_BOX     '1'  // number of the DOFReality control box (1=left, 2=right)
-
-// Adjust these according to your firmware version.
-
-#define DOFR_BOARD   'U'  // Arduino board (U = UNO, M = MEGA)
-#define DOFR_MODEL    6   // model ID (5=H6, 6=P6)
-#define DOFR_CONF    'X'  // SFU gear configuration (A or B for 6 motors, X for 3 or 2 motors)
-
-// The following assembles the version response expected by the DOFReality Tool.
-
-#ifdef DOFR_BOX
-#  if (DOFR_BOX == '1')
-#     define V_BOX_C "1"
-#     define V_BOX_S ""
-#  elif (DOFR_BOX == '2')
-#     define V_BOX_C "2"
-#     define V_BOX_S "R"
-#  else
-#     error "invalid setting for DOFR_BOX"
-#  endif
-#endif
-
-#if (DOFR_BOARD == 'U')
-#   define V_BOARD_C "U"
-#   define V_BOARD_S "UNO"
-#elif (DOFR_BOARD == 'M')
-#   define V_BOARD_C "M"
-#   define V_BOARD_S "MEGA" // TODO needs verification
-#else
-#   error "invalid setting for DOFR_BOARD"
-#endif
-
-#if (DOFR_MODEL == 5)
-#   define V_TYPE_C "H"
-#   define V_MODEL_C "5"
-#   define V_MOTORS_C "6"
-#elif (DOFR_MODEL == 6)
-#   define V_TYPE_C "P"
-#   define V_MODEL_C "6"
-#   define V_MOTORS_C "6"
-#else
-#   error "invalid setting for DOFR_MODEL"
-#endif
-
-#ifdef MODE1
-#  define V_MODE_C "1" // TODO needs verification (maybe used in "_M1_" and "MODE1"?)
-#endif
-#ifdef MODE2
-#  define V_MODE_C "2" // TODO needs verification (maybe used in "_M2_" and "MODE2"?)
-#endif
-
-#if (DOFR_CONF == 'A')
-#   define V_CONF_C "A"
-#elif (DOFR_CONF == 'B')
-#   define V_CONF_C "B"
-#elif (DOFR_CONF == 'X')
-#   define V_CONF_C ""
-#else
-#   error "invalid setting for DOFR_CONF"
-#endif
-
-#define DOFR_VERSION "name_hex:" V_BOARD_C V_TYPE_C V_MOTORS_C V_BOX_S "_M1_" V_CONF_C ".00000\n" \
-                     "compile: date=Jan 01 2018 time=00:00:00\n" \
-                     V_BOARD_S " MODE1 SMC3_P\n" \
-                     "ID_MODEL=" V_MODEL_C " v6d=" V_BOX_C
-
-//    Note about directions: Internally "forward" means that the values of "target" and "feedback" increase,
-//    the motor moves the platform "up". "Backward" is the opposite. The DOFReality platform uses hall sensors
-//    for the feedback, which deliver increasing values when turned clockwise, and decreasing values when
-//    turned counterclockwise. Depending on the configuration ("A" or "B") some of the sensors will turn
-//    clockwise when the platform goes down, so the feedback is reversed for that motor. To make sure feedback
-//    is always increasing when the platform goes up, this is taken care of by the REVERSE macro. For the sensors
-//    that run reversed, the motors also need to run reversed, which is also taken care of accordingly.
-
-#ifdef DOFR_BOX
-#  if (DOFR_CONF == 'A')
-#     if (DOFR_BOX == '1')
-#        define REVERSE { 1, 1, 1 }
-#     elif (DOFR_BOX == '2')
-#        define REVERSE { 0, 0, 1 }
-#     endif
-#  elif (DOFR_CONF == 'B')
-#     if (DOFR_BOX == '1')
-#        define REVERSE { 1, 1, 0 }
-#     elif (DOFR_BOX == '2')
-#        define REVERSE { 0, 0, 0 }
-#     endif
-#  endif
-#endif
-#ifndef REVERSE
-#  define REVERSE { 0, 0, 0 }
-#endif
-
-//    One would expect that increasing incoming target values should make the platform move upwards.
-//    However, the DOFReality control boxes have an odd behavior: motors L1 and L3, as well as motor
-//    R2 move *downwards* when the incoming target values increase! Apparently SRS (Sim Racing Studio)
-//    and even FlyPT Mover expect this, so the INVERT macro takes care of this.
-
-#ifdef DOFR_BOX
-#  if (DOFR_BOX == '1')
-#     define INVERT { 1, 0, 1 }
-#  elif (DOFR_BOX == '2')
-#     define INVERT { 0, 1, 0 }
-#  endif
-#endif
-#ifndef INVERT
-#  define INVERT { 0, 0, 0 }
-#endif
-
-//    By default the motors move until the values of feedback and target are the same.
-//    The DOFReality P6 platform with SFU gears scales the requested target positions down by the
-//    following percentages (the values have been determined by measuring the curves displayed by
-//    the "SMC3 Setup and Monitor Utility"). '0' means no scaling.
-//    It would appear that the values are the same for all types of platforms, but let's be
-//    prepared for different setups. If you increase these values (maximum is 100, for which you
-//    should use 0 instead, for less processing), your platform will move further. So be careful,
-//    because this may mean that parts might collide!
-
-#ifdef DOFR_BOX
-#  define SCALE { 46, 46, 46 }
-#endif
-#ifndef SCALE
-#  define SCALE { 0, 0, 0 }
-#endif
-
-//    COMMAND SET:
-//
-//    []                         Drive all motors to defined stop positions and hold there (not implemented)
-//    [Axx],[Bxx],[Cxx]          Send position updates for Motor 1,2,3 where xx is the binary position limited to range 0-1024
-//    [Dxx],[Exx],[Fxx]          Send the Kp parameter for motor 1,2,3 where xx is the Kp value multiplied by 100
-//    [Gxx],[Hxx],[Ixx]          Send the Ki parameter for motor 1,2,3 where xx is the Ki value multiplied by 100
-//    [Jxx],[Kxx],[Lxx]          Send the Kd parameter for motor 1,2,3 where xx is the Kd value multiplied by 100
-//    [Mxx],[Nxx],[Oxx]          Send the Ks parameter for motor 1,2,3 where xx is the Ks value
-//    [Pxy],[Qxy],[Rxy]          Send the PWMmin and PWMmax values x is the PWMmin and y is PWMmax each being in range 0-255
-//    [Sxy],[Txy],[Uxy]          Send the Motor Min/Max Limits (x) and Input Min/Max Limits (y) (Note same value used for Min and Max)
-//    [Vxy],[Wxy],[Xxy]          Send the Feedback dead zone (x) and the PWM reverse duty (y) for each motor
-//    [Zx-]                      Send the PIDProcessDivider (second byte not yet used)
-//    [~xy]                      Send timer 1 (x) and timer 2 (y) frequencies (kHz)
-//    [mox]                      Monitor motor x (x=1,2,3 - 0 turns off monitoring)
-//    [rdx]                      Read a value from the controller where x is the code for the parameter to read
-//    [enx]                      Enable motor x (x=1,2,3)
-//    [ena]                      Enable all motors
-//    [sav]                      Save parameters to non-volatile memory
-//    [ver]                      Send the SMC3 software version
-//    [v00]                      Send DOFReality compatible software version (only with DOFR_BOX macro defined)
-//
-
-//    Arduino UNO pins used:
-//
-//                           +----+              +------+
-//                         +-|PWR |--------------| USB  |-----+
-//                         | |    |              |      |     |
-//                         | +----+              +------+    o|
-//                         |                                 o|
-//                         |                                 o|AREF
-//                         |                                 o|GND
-//                       NC|o                                o|13
-//                    IOREF|o   +----+                       o|12
-//                    RESET|o   |    |                       o|11~    Motor 3 PWM
-//                     3.3V|o   |    |                       o|10~    Motor 2 PWM
-//                       5V|o   |    |    Arduino            o|9~     Motor 1 PWM
-//                      GND|o   |    |      UNO              o|8
-//                      GND|o   |    |                       |
-//                      VIN|o   |    |                       o|7      Motor 3 ENB
-//                         |    |    |                       o|6~     Motor 3 ENA
-//    Motor 1 Feedback   A0|o   |    |                       o|5~     Motor 2 ENB
-//    Motor 2 Feedback   A1|o   |    |                       o|4      Motor 2 ENA
-//    Motor 3 Feedback   A2|o   |    |                       o|3~     Motor 1 ENB
-//                       A3|o   |    |                       o|2      Motor 1 ENA
-//                       A4|o   |    |                       o|1
-//                       A5|o   +-/\-+                       o|0
-//                         +-\                        /---------+
-//                            \--------------------/
 
 #include <EEPROM.h>
+#include <avr/wdt.h>
 
-#define SOFTWARE_VERSION 210  // divide by 100 to get version - i.e. 101 = version 1.01
+//****************************************************************************************************************
+//    Things you may want to change
+//****************************************************************************************************************
 
-#define EEPROM_MARKER 115  // increment whenever the layout of data stored in EEPROM changes
+// Pot scaling: these two raw analogue readings become 0 and 1023. This is the 1.8x magnification.
+// If you change them, set Kp, Max Limits and Clip Input again.
+#define POT_RAW_MIN        220
+#define POT_RAW_MAX        790
 
-#define BAUD_RATE 500000   // serial data rate
+#define SOFT_START_MS     4000UL   // time to blend from the rest position into the game motion
+#define PARK_MS           4000UL   // time to return to the rest position
+#define PARK_DELAY_MS    10000UL   // park after this long without any serial data
 
-#define LED_BLINK_TIME 1000   // milliseconds
+#define SLEW_STEP            8     // max increase of motor power per PID cycle (0-255). Reducing power is never delayed
 
-// defines for setting and clearing register bits
-#ifndef cbi
-#  define cbi(sfr, bit) (_SFR_BYTE(sfr) &= ~_BV(bit))
+#define FRICTION_RAMP        6     // PWMmin is reached at this distance from the target (0-1023 scale). Higher = softer
+
+#define BRAKE_AHEAD          8     // brake if the lever would pass Clip Input within this many steps of 8 ms (0 = off)
+#define BRAKE_MIN_MOVE      40     // ignore slower movements (in the same time), so pot noise cannot trigger it
+#define BRAKE_GAIN          10     // braking power for each position past Clip Input, up to PWMrev
+
+#define LIMIT_SAMPLES        4     // PID cycles outside Max Limits before the safety stop (4 = 1 ms, ignores pot noise)
+#define STALL_MS           300     // safety stop if a motor gets full PWMmax for this long and does not move
+#define STALL_MOVE          12     // smallest movement (0-1023 scale) that counts as moving
+#define STALL_MIN_PWM      100     // the stall check is off below this power, so a low PWMmax can be used when testing
+
+//#define ENABLE_MOTOR3            // uncomment only if a third motor AND its pot are connected
+
+//****************************************************************************************************************
+//    Commands (each one is '[' + 3 bytes + ']')
+//
+//    [Axx],[Bxx],[Cxx]     Position for motor 1,2,3 (0-1023)
+//    [Dxx],[Exx],[Fxx]     Kp x100                      [Gxx],[Hxx],[Ixx]     Ki x100
+//    [Jxx],[Kxx],[Lxx]     Kd x100                      [Mxx],[Nxx],[Oxx]     Ks (Kd is updated every Ks cycles)
+//    [Pxy],[Qxy],[Rxy]     PWMmin (x), PWMmax (y)       [Sxy],[Txy],[Uxy]     Max Limits (x), Clip Input (y)
+//    [Vxy],[Wxy],[Xxy]     Deadzone (x), PWMrev (y)     [Zx-]                 PID divider (1-10)
+//    [~xy]                 PWM frequency in kHz: motors 1 and 2 (x), motor 3 (y)
+//    [en1],[en2],[en3]     Enable one motor             [ena]                 Enable all motors
+//    [mo1],[mo2],[mo3]     Monitor a motor              [mo0]                 Stop monitoring
+//    [rdx]                 Read back value x            [sav]                 Save the settings to EEPROM
+//    [ver]                 Read the firmware version
+//
+//    Max Limits and Clip Input are distances from both ends of the range: a HIGHER value means LESS travel.
+//
+//    Pins
+//
+//                    Motor 1    Motor 2    Motor 3
+//    PWM               9          10         11        to IBT-2 PWM input
+//    ENA               2          4          6         to the other IBT-2 PWM input (direction)
+//    ENB               3          5          7         to IBT-2 R_EN and L_EN (both together)
+//    Pot               A0         A1         A2
+//
+//    Pin 8 is a test signal that toggles every cycle. Do not connect anything to it.
+//    The "L" LED on the Arduino is on after a safety stop.
+//****************************************************************************************************************
+
+#define SOFTWARE_VERSION   111          // divide by 100
+#define EEPROM_MARKER      114          // same layout as version 1.00
+#define EEPROM_SIZE        53
+#define BAUD_RATE          500000
+
+#define START_BYTE         '['
+#define END_BYTE           ']'
+
+#define PID_PERIOD_US      250          // up to 4000 PID cycles per second
+#define SPEED_CYCLES       32           // measure the speed every 32 cycles (8 ms). Do not go above 32
+#define MONITOR_CYCLES     80           // send monitor data every 80 cycles (20 ms)
+#define DEBUG_PIN          8
+
+#define MAX_POS            1023
+#define POT_SAMPLES        4            // the scaling below expects exactly 4
+#define POT_FAULT_LOW      (10 * POT_SAMPLES)      // raw readings this close to 0 V or 5 V mean a broken wire
+#define POT_FAULT_HIGH     (1013 * POT_SAMPLES)
+#define POT_OFFSET         (POT_RAW_MIN * POT_SAMPLES)
+#define POT_SPAN           ((POT_RAW_MAX - POT_RAW_MIN) * POT_SAMPLES)
+
+// Same result as map(raw, POT_RAW_MIN, POT_RAW_MAX, 0, 1023), but without a slow division on every reading
+#define POT_FACTOR         (((unsigned long)MAX_POS * 262144UL + POT_SPAN - 1) / POT_SPAN)
+
+#ifdef ENABLE_MOTOR3
+#  define MOTORS_USED      3
+#else
+#  define MOTORS_USED      2
 #endif
-#ifndef sbi
-#  define sbi(sfr, bit) (_SFR_BYTE(sfr) |= _BV(bit))
-#endif
 
-// defines for setting and clearing bits
-#define SetBit(var, bit) (var |= 1 << bit)
-#define ClrBit(var, bit) (var &= ~(1 << bit))
-
-#define START_BYTE '['                  // Start Byte for serial commands
-#define END_BYTE ']'                    // End Byte for serial commands
-#define PROCESS_PERIOD_uS 250           // 244 -> 4096 per second approx
-
-#define RESOLUTION  1024                // resolution of feedback sensors (0-1023)
-#define MAX_POS     (RESOLUTION - 1)
-#define NEUTRAL_POS (RESOLUTION / 2)    // the neutral position of the motor
-#define INV(n)      (MAX_POS - (n))     // inverts feedback values
-
-//    Soft start/stop
-
-#define ADAPTATION_TIME    4000  // time (ms) to adapt to target postions
-#define ADAPTATION_RES      100  // resolution of adaptation
-#define COMM_LOST_TIME     2000  // max. time (ms) since last serial communication, after which motors go to idle
-#define COMM_BACK_TIME      100  // min. time (ms) since last serial communication, after which motors go to neutral
-
-enum States {
-  Idle,        // position at power up
-  ToIdle,      // moving towards the idle position
-  ToNeutral,   // moving towards the neutral position
-  Adapting,    // adapting to dynamic target position
-  Synced       // synchronized with requested target position
+enum MotorState
+{
+    Hold,       // holding the rest position, waiting for position data
+    SoftStart,  // blending from the rest position into the game motion
+    Running,    // following the game
+    Parking     // returning to the rest position
 };
 
-// --- LUIS: CUSTOM SOFT START VARIABLES ---
-unsigned long softStartStartTime = 0;
-bool softStartActive = false;
-#define SOFT_START_DURATION 10000  // 10 Seconds total sequential startup
-
-unsigned long AdaptationStart;
-unsigned long LastComm = 0;
-int AdaptationFactor = 0;
-States State = Idle;
-
-//    Motor data
-
-typedef struct {
-  // dynamic values:
-  int feedback;            // current position (0-1023)
-  int target;              // target position (0-1023)
-  int idle;                // idle position (0-1023)
-  int pwmOut;              // current PWM value; >0 = up, <0 = down
-  bool disabled;           // motor is not authorized to move
-  // pid calculation values:
-  int cumError;            // cumulative PID error
-  long dTerm_x100;         // derivative D term
-  int lastPos;             // last position (for calculating dTerm_x100)
-  int kdCounter;           // counter for calculating dTerm_x100
-  // setup in EEPROM:
-  int deadzone;            // feedback deadzone to ignore around center position
-  int cutoffMin;           // min position beyond which the motor is disabled
-  int cutoffMax;           // max position beyond which the motor is disabled
-  int clipMin;             // min acceptable target position
-  int clipMax;             // max acceptable target position
-  int centerOffset;        // adjust center offset of feedback position
-  int kp_x100;             // the proportional term of the PID loop; larger value drives harder (0-1000)
-  int ki_x100;             // the integral term to steady state; large values may overshoot and oscillate
-  int kd_x100;             // the derivative term reduces overshoot; slows movement under large steps
-  int ks;                  // the smoothing parameter; limits kd to only update every N runs
-  int pwmMin;              // min PWM value
-  int pwmMax;              // max PWM value
-  int pwmRev;              // PWM value for backing up after overshooting
-  // programmatic values:
-  int number;              // motor number (for motor specific handling)
-  bool reverse;            // motor and feedback is reverse
-  bool invert;             // target values are inverted
-  int scale;               // scale factor for target values (percent)
-  int feedbackPin;         // analog input pin for positioning feedback
-  int enaPinA;             // ENA output pin A for Motor H-Bridge (ie PortD bit position)
-  int enaPinB;             // ENA output pin B for Motor H-Bridge (ie PortD bit position)
-  int pwmPin;              // PWM output pin
-} MotorData;
-
-MotorData Motor1;
-MotorData Motor2;
-MotorData Motor3;
-
-// Array of pointers to the motors, for indexed access:
-
-MotorData *Motor[] = { &Motor1, &Motor2, &Motor3 };
-
-const bool Reverse[] = REVERSE;
-const bool Invert[] = INVERT;
-const int Scale[] = SCALE;
-const int FeedbackPin[] = { A0, A1, A2 };
-const int EnaPinA[] = { 2, 4, 6 };
-const int EnaPinB[] = { 3, 5, 7 };
-const int PwmPin[] = { 9, 10, 11 };
-
-const int DEBUG_PIN = 8;   // Used for testing to monitor PID timing on Oscilloscope
-
-// --- PROTOTYPES ---
-int GetFeedback(MotorData &m);
-void MyPWMWrite(uint8_t pin, uint8_t val);
-void SendResponse(unsigned int Cmd);
-
-void InitMotor(MotorData &m, int Index)
+struct MotorData
 {
-  m.feedback     =    0;
-  m.target       = NEUTRAL_POS;
-  m.idle         =    0;
-  m.pwmOut       =    0;
-  m.disabled     = true;
-  m.cumError     =    0;
-  m.dTerm_x100   =    0;
-  m.lastPos      =    0;
-  m.kdCounter    =    0;
-  m.deadzone     =    0;
-  m.cutoffMin    =   50;
-  m.cutoffMax    = INV(m.cutoffMin);
-  m.clipMin      =  190;
-  m.clipMax      = INV(Motor1.clipMin);
-  m.centerOffset =    0;
-  m.kp_x100      =  120;
-  m.ki_x100      =    1;
-  m.kd_x100      =   10;
-  m.ks           =    5;
-  m.pwmMin       =    0;
-  m.pwmMax       =  180;
-  m.pwmRev       =  200;
-  m.number       = Index + 1;
-  m.reverse      = Reverse[Index];
-  m.invert       = Invert[Index];
-  m.scale        = Scale[Index];
-  m.feedbackPin  = FeedbackPin[Index];
-  m.enaPinA      = EnaPinA[Index];
-  m.enaPinB      = EnaPinB[Index];
-  m.pwmPin       = PwmPin[Index];
+    // settings (saved in EEPROM)
+    int  cutoffMin, cutoffMax;      // Max Limits: safety stop beyond these positions
+    int  clipMin, clipMax;          // Clip Input: the target never goes beyond these positions
+    int  deadZone;
+    int  kp, ki, kd;                // all x100
+    int  ks;
+    int  pwmMin, pwmMax, pwmRev;
 
-  pinMode(m.feedbackPin, INPUT);
-  pinMode(m.enaPinA, OUTPUT);
-  pinMode(m.enaPinB, OUTPUT);
-  pinMode(m.pwmPin, OUTPUT);
+    // live values
+    int  feedback;                  // measured position (0-1023)
+    int  target;                    // position asked by the game, after Clip Input
+    int  setpoint;                  // position the motor follows now
+    int  moveFrom;                  // where the current soft start or parking began
+    int  home;                      // rest position, measured at power up
+    int  drive;                     // power applied now: -255..255, above 0 = forward (feedback increases)
+    bool disabled;
 
-  m.idle = m.lastPos = GetFeedback(m);
-}
+    // soft start and parking
+    MotorState state;
+    bool newPosition;               // position data arrived since the last cycle
+    unsigned long moveStart;        // when the current soft start or parking began
+    int  blend;                     // progress of that movement: 0 = start, 1024 = end
 
-unsigned int RxBuffer[5] = { 0 };   // 5 byte Rx Command Buffer
-unsigned int LoopCount = 0;         // typically at most around 4000, so 'unsigned int' is enough
-byte ErrorCount = 0;                // serial receive error detected by invalid packet start/end bytes
-byte PowerScale = 7;                // used to divide(shift) PID result changes when in low power
+    // PID memory
+    int  cumError;
+    int  lastPosition;
+    int  ksCount;
+    long dTerm;
 
-int OutputPort;
+    // speed measurement, for braking before Clip Input
+    int  speedSum;                  // sum of the positions in the current 8 ms block
+    int  lastSum;                   // the same for the previous block
+    byte speedCount;
+    int  ahead;                     // expected movement during the next 65 ms (0 when slow)
 
-int PIDProcessDivider = 1;  // divider for the PID process timer
-int SerialFeedbackEnabled = 0;
+    // safety checks
+    bool potFault;
+    byte outsideCount;
+    int  stallDirection;
+    int  stallPosition;
+    unsigned int stallStart;
+};
 
-int Timer1FreqkHz = 25;   // PWM freq used for Motor 1 and 2
-int Timer2FreqkHz = 31;   // PWM freq used for Motor 3
+const byte PinPwm[3] = {  9, 10, 11 };
+const byte PinEna[3] = {  2,  4,  6 };
+const byte PinEnb[3] = {  3,  5,  7 };
+const byte PinPot[3] = { A0, A1, A2 };
+
+// EEPROM addresses, same as version 1.00                    motor 1, 2, 3
+const byte AdrCutoff[3]   = {  1,  6, 31 };
+const byte AdrClip[3]     = {  2,  7, 32 };
+const byte AdrDeadZone[3] = {  5, 10, 35 };
+const byte AdrKp[3]       = { 11, 17, 36 };   // two bytes each
+const byte AdrKi[3]       = { 13, 19, 38 };
+const byte AdrKd[3]       = { 15, 21, 40 };
+const byte AdrKs[3]       = { 44, 46, 48 };
+const byte AdrPwmMin[3]   = { 23, 24, 42 };
+const byte AdrPwmMax[3]   = { 25, 26, 43 };
+const byte AdrPwmRev[3]   = { 27, 28, 29 };
+#define ADR_DIVIDER   50
+#define ADR_FREQ1     51
+#define ADR_FREQ2     52
+
+MotorData Motor[3];
+
+unsigned long LastPacket = 0;       // when the last valid command arrived
+
+int  PidDivider = 1;
+int  Timer1FreqKHz = 25;            // PWM frequency of motors 1 and 2
+int  Timer2FreqKHz = 31;            // PWM frequency of motor 3
+unsigned long PwmFactor = 0;        // converts 0-255 to timer 1 counts
+bool NoData = false;                // no command for PARK_DELAY_MS
+
+unsigned long LoopCount = 0;
+unsigned long LastCount = 0;
+byte MonitorMotor = 0;              // 0 = off, 1-3 = motor sent to the utility
+
+byte SaveImage[EEPROM_SIZE];        // settings waiting to be written, one byte per cycle
+byte SavePosition = EEPROM_SIZE;    // EEPROM_SIZE = nothing to write
+
 
 //****************************************************************************************************************
-//    Setup the PWM pin frequencies
-//
+//    PWM
 //****************************************************************************************************************
 
-void InitialisePWMTimer1(int Freq)     // Used for pins 9 and 10
+void InitPwmTimer1(int FreqKHz)     // pins 9 and 10
 {
-    uint8_t wgm = 8;    //setting the waveform generation mode to 8 - PWM Phase and Freq Correct
-    TCCR1A = (TCCR1A & B11111100) | (wgm & B00000011);
-    TCCR1B = (TCCR1B & B11100111) | ((wgm & B00001100) << 1);
-    TCCR1B = (TCCR1B & B11111000) | 0x01;    // Set the prescaler to minimum (ie divide by 1)
+    unsigned int Top = (F_CPU / 2) / (FreqKHz * 1000UL);
 
-    unsigned int CountTOP;
-
-    CountTOP = (F_CPU / 2) / ((unsigned int)Freq * 1000);    // F_CPU is the oscillator frequency - Freq is the wanted PWM freq/1000
-
-    ICR1 = CountTOP;          // Set the TOP of the count for the PWM
+    TCCR1A = TCCR1A & 0b11111100;                 // mode 8: phase and frequency correct, top = ICR1
+    TCCR1B = 0b00010001;                          // no prescaler
+    ICR1 = Top;
+    PwmFactor = ((unsigned long)Top * 256UL) / 255UL + 1;
 }
 
-void InitialisePWMTimer2(int Freq)
+void InitPwmTimer2(int FreqKHz)     // pin 11: 31 kHz or 3.9 kHz only
 {
-    int Timer2DivideMode = (((unsigned int)Freq * 1000) >= 15000) ? 0x01 : 0x02;
-    TCCR2B = TCCR2B & 0b11111000 | Timer2DivideMode;
+    TCCR2B = (TCCR2B & 0b11111000) | (FreqKHz >= 15 ? 0x01 : 0x02);
 }
 
-void MyPWMWrite(uint8_t pin, uint8_t val)
+void SetPwmFrequencies(int Freq1, int Freq2)
 {
-    #define OCR1A_MEM      0x88
-    #define OCR1B_MEM      0x8A
+    Timer1FreqKHz = constrain(Freq1, 1, 100);
+    Timer2FreqKHz = constrain(Freq2, 1, 100);
+    InitPwmTimer1(Timer1FreqKHz);
+    InitPwmTimer2(Timer2FreqKHz);
+}
 
-    // casting "val" to be larger so that the final value (which is the partially
-    // the result of multiplying two potentially high value int16s) will not truncate
-    uint32_t tmp = val;
-
-    if (val == 0)
+void WritePwm(byte Index, int Value)
+{
+    if (Index == 2)
     {
-        digitalWrite(pin, LOW);
+        analogWrite(PinPwm[2], Value);
     }
-    else if (val == 255)
+    else if (Value <= 0)
     {
-        digitalWrite(pin, HIGH);
+        digitalWrite(PinPwm[Index], LOW);         // also disconnects the timer from the pin
+    }
+    else if (Value >= 255)
+    {
+        digitalWrite(PinPwm[Index], HIGH);
     }
     else
     {
-        uint16_t regLoc16 = 0;
-        uint16_t top;
-
-        switch(pin)
+        unsigned int Counts = (Value * PwmFactor) >> 8;
+        if (Index == 0)
         {
-            case 9:
-                sbi(TCCR1A, COM1A1);
-                regLoc16 = OCR1A_MEM;
-                top = ICR1;                  // Timer1_GetTop();
-                break;
-            case 10:
-                sbi(TCCR1A, COM1B1);
-                regLoc16 = OCR1B_MEM;
-                top = ICR1;                  // Timer1_GetTop();
-                break;
-        }
-        tmp = (tmp * top) / 255;
-        _SFR_MEM16(regLoc16) = tmp;          // (tmp * top) / 255;
-    }
-}
-
-// --- Direction and Soft Start Logic ---
-#define BACKWARD false
-#define FORWARD  true
-
-void SetDir(MotorData &m, bool Fwd)
-{
-    if (Fwd ^ m.reverse)
-    {
-        SetBit(OutputPort, m.enaPinA);
-#ifndef MODE2
-        ClrBit(OutputPort, m.enaPinB);
-#endif
-    }
-    else
-    {
-        ClrBit(OutputPort, m.enaPinA);
-#ifndef MODE2
-        SetBit(OutputPort, m.enaPinB);
-#endif
-    }
-}
-
-void SetPwm(MotorData &m, int Pwm, bool isInverted)
-{
-    int safePwm = Pwm;
-
-    // Check if we are currently in the 10-second startup window
-    if (softStartActive)
-    {
-        unsigned long elapsed = millis() - softStartStartTime;
-        
-        if (elapsed < SOFT_START_DURATION)
-        {
-            unsigned long thirdTime = SOFT_START_DURATION / 3; // ~3.3 seconds point
-            int limit = 255; 
-
-            if (m.number == 1) // MOTOR 1 (Right Motor)
-            {
-                if (elapsed < thirdTime)
-                {
-                    limit = map(elapsed, 0, thirdTime, 30, 255);
-                }
-            } 
-            else if (m.number == 2) // MOTOR 2 (Left Motor)
-            {
-                if (elapsed < thirdTime)
-                {
-                    limit = 0; 
-                }
-                else if (elapsed < 2 * thirdTime)
-                {
-                    limit = map(elapsed, thirdTime, 2 * thirdTime, 30, 255);
-                }
-            }
-            else if (m.number == 3) // MOTOR 3
-            {
-                if (elapsed < 2 * thirdTime)
-                {
-                    limit = 0; 
-                }
-                else
-                {
-                    limit = map(elapsed, 2 * thirdTime, SOFT_START_DURATION, 30, 255);
-                }
-            }
-
-            // MODE2 IBT-2 Safety: Handle Inverted PWM for your 130kg rig
-            if (isInverted)
-            {
-                int invLimit = 255 - limit;
-                if (safePwm < invLimit) safePwm = invLimit;
-            }
-            else
-            {
-                if (safePwm > limit) safePwm = limit;
-            }
+            OCR1A = Counts;
+            TCCR1A |= _BV(COM1A1);
         }
         else
         {
-            // 10 seconds have passed, exit soft start mode permanently
-            softStartActive = false;
+            OCR1B = Counts;
+            TCCR1A |= _BV(COM1B1);
         }
     }
+}
 
-    if (m.number == 3)
+// All motor pins are on port D: pin number = bit number
+
+void PinHigh(byte Pin) { PORTD |= (1 << Pin); }
+void PinLow(byte Pin)  { PORTD &= ~(1 << Pin); }
+
+// Drive one motor. The IBT-2 stays enabled; the motor sees the difference between the ENA and PWM pins.
+// 0 = brake: both sides of the motor are connected to ground.
+
+void SetDrive(byte Index, int Drive)
+{
+    if (Drive > 0)
     {
-        analogWrite(m.pwmPin, safePwm);
+        WritePwm(Index, 255 - Drive);             // with ENA high the motor is driven while PWM is low
+        PinHigh(PinEna[Index]);
     }
     else
     {
-        MyPWMWrite(m.pwmPin, safePwm);
+        WritePwm(Index, -Drive);
+        PinLow(PinEna[Index]);
+    }
+    Motor[Index].drive = Drive;
+}
+
+// Switch the IBT-2 on. The short off pulse clears a stored overheat shutdown (the BTS7960 needs at least 3 us).
+
+void EnableBridge(byte Index)
+{
+    PinLow(PinEnb[Index]);
+    delayMicroseconds(20);
+    PinHigh(PinEnb[Index]);
+}
+
+
+//****************************************************************************************************************
+//    Position feedback
+//****************************************************************************************************************
+
+void ReadFeedback(byte Index)
+{
+    MotorData &m = Motor[Index];
+    int Sum = 0;
+
+    for (byte i = 0; i < POT_SAMPLES; i++)
+    {
+        Sum += analogRead(PinPot[Index]);
+    }
+
+    m.potFault = (Sum < POT_FAULT_LOW || Sum > POT_FAULT_HIGH);
+
+    Sum = constrain(Sum - POT_OFFSET, 0, POT_SPAN);
+    m.feedback = (Sum * POT_FACTOR) >> 18;
+}
+
+
+//****************************************************************************************************************
+//    Soft start and parking
+//****************************************************************************************************************
+
+// Begin a slow movement from wherever the motor is now
+
+void StartMove(MotorData &m, MotorState NewState)
+{
+    m.moveFrom = m.feedback;
+    m.setpoint = m.feedback;
+    m.moveStart = millis();
+    m.blend = 0;
+    m.state = NewState;
+}
+
+// Progress of a slow movement, 0-1024. It starts and ends gently.
+
+int CalcBlend(unsigned long Elapsed, unsigned long Duration)
+{
+    if (Elapsed >= Duration)
+    {
+        return 1024;
+    }
+    long p = Elapsed * 1024UL / Duration;
+    return (((p * p) >> 10) * (3072 - 2 * p)) >> 10;
+}
+
+void UpdateState(MotorData &m)
+{
+    if (m.newPosition && (m.state == Hold || m.state == Parking))
+    {
+        StartMove(m, SoftStart);
+    }
+    else if (NoData && (m.state == SoftStart || m.state == Running))
+    {
+        StartMove(m, Parking);
+    }
+    m.newPosition = false;
+
+    if (m.state == Running)
+    {
+        m.setpoint = m.target;
+    }
+    else if (m.state == SoftStart || m.state == Parking)
+    {
+        unsigned long Elapsed = millis() - m.moveStart;
+        int End = (m.state == SoftStart) ? m.target : m.home;
+
+        if ((LoopCount & 7) == 0)                 // every 2 ms is enough, and saves time
+        {
+            m.blend = CalcBlend(Elapsed, (m.state == SoftStart) ? SOFT_START_MS : PARK_MS);
+        }
+        m.setpoint = m.moveFrom + (((long)(End - m.moveFrom) * m.blend) >> 10);
+
+        if (m.blend == 1024)
+        {
+            m.state = (m.state == SoftStart) ? Running : Hold;
+        }
     }
 }
 
+
 //****************************************************************************************************************
-//    EEPROM handling
-//
+//    Safety stop: all motors off and braked. A motor runs again only after an enable command ([ena], [en1]...)
 //****************************************************************************************************************
 
-#define EEPROMread  false
-#define EEPROMwrite true
-static bool EEPROMrw = EEPROMread;
-
-void EEPROMbyte(int &Address, int &Value)
+void SafetyStop()
 {
-    if (EEPROMrw == EEPROMread)
+    for (byte i = 0; i < MOTORS_USED; i++)
     {
-        Value = EEPROM.read(Address++);
+        SetDrive(i, 0);
+        Motor[i].disabled = true;
     }
-    else if (EEPROMrw == EEPROMwrite)
-    {
-        EEPROM.update(Address++, Value);
-    }
+    digitalWrite(LED_BUILTIN, HIGH);
 }
 
-void EEPROMword(int &Address, int &Value)
+void EnableMotor(byte Index)
 {
-    if (EEPROMrw == EEPROMread)
+    if (Index >= MOTORS_USED)
     {
-        Value = EEPROM.read(Address++) * 256 + EEPROM.read(Address++);
-    }
-    else if (EEPROMrw == EEPROMwrite)
-    {
-        int h = Value / 256;
-        int l = Value - (256 * h);
-        EEPROM.update(Address++, h);
-        EEPROM.update(Address++, l);
-    }
-}
-
-void EEPROMhandler(bool ReadWrite)
-{
-    EEPROMrw = ReadWrite;
-    int Address = 1; // address 0 contains the EEPROM_MARKER
-    for (int i = 0; i < 3; i++)
-    {
-        MotorData *m = Motor[i];
-        EEPROMbyte(Address, m->deadzone);
-        EEPROMbyte(Address, m->cutoffMin);
-        EEPROMbyte(Address, m->clipMin);
-        EEPROMword(Address, m->kp_x100);
-        EEPROMword(Address, m->ki_x100);
-        EEPROMword(Address, m->kd_x100);
-        EEPROMword(Address, m->ks);
-        EEPROMbyte(Address, m->pwmMin);
-        EEPROMbyte(Address, m->pwmMax);
-        EEPROMbyte(Address, m->pwmRev);
-    }
-    EEPROMbyte(Address, PIDProcessDivider);
-    EEPROMbyte(Address, Timer1FreqkHz);
-    EEPROMbyte(Address, Timer2FreqkHz);
-}
-
-//****************************************************************************************************************
-//    Write all configurable parameters to EEPROM
-//
-//****************************************************************************************************************
-
-void WriteEEPROM()
-{
-    EEPROM.update(0, EEPROM_MARKER);
-    EEPROMhandler(EEPROMwrite);
-}
-
-//****************************************************************************************************************
-//    Read all configurable parameters from EEPROM
-//
-//****************************************************************************************************************
-
-void ReadEEPROM()
-{
-    int Marker = EEPROM.read(0);
-    if (Marker != EEPROM_MARKER) // EEPROM was not set before, set default values
-    {
-        WriteEEPROM();
         return;
     }
-    EEPROMhandler(EEPROMread);
-    Motor1.cutoffMax = INV(Motor1.cutoffMin);
-    Motor1.clipMax   = INV(Motor1.clipMin);
-    Motor2.cutoffMax = INV(Motor2.cutoffMin);
-    Motor2.clipMax   = INV(Motor2.clipMin);
-    Motor3.cutoffMax = INV(Motor3.cutoffMin);
-    Motor3.clipMax   = INV(Motor3.clipMin);
-}
 
-//****************************************************************************************************************
-//    Send two bytes via serial in response to a request for information
-//
-//****************************************************************************************************************
-
-void SendTwoValues(int id, int v1, int v2)
-{
-    Serial.write(START_BYTE);
-    Serial.write(id);
-    Serial.write(v1);
-    Serial.write(v2);
-    Serial.write(END_BYTE);
-}
-
-//****************************************************************************************************************
-//    Send a single word value via serial in response to a request for information
-//
-//****************************************************************************************************************
-
-void SendValue(int id, int value)
-{
-    int high = value / 256;
-    int low = value - (high * 256);
-    SendTwoValues(id, high, low);
-}
-
-//****************************************************************************************************************
-//    Get two byte values from RxBuffer
-//
-//****************************************************************************************************************
-
-void GetTwoValues(int &v1, int &v2)
-{
-    v1 = RxBuffer[1];
-    v2 = RxBuffer[2];
-}
-
-//****************************************************************************************************************
-//    Get a word value from RxBuffer
-//
-//****************************************************************************************************************
-
-int GetValue()
-{
-    return RxBuffer[1] * 256 + RxBuffer[2];
-}
-
-//****************************************************************************************************************
-//    Calculate how many PID calculations have been performed since last requested
-//
-//****************************************************************************************************************
-
-unsigned int DeltaLoopCount()
-{
-    unsigned int Count = LoopCount;
-    LoopCount = 0;
-    return Count;
-}
-
-//****************************************************************************************************************
-//    Process the incoming serial commands
-//
-//****************************************************************************************************************
-
-void ParseCommand()
-{
-    MotorData *m;
-    unsigned int Cmd = RxBuffer[0];
-    switch (Cmd)
+    MotorData &m = Motor[Index];
+    if (m.disabled)
     {
-        case 'A':
-        case 'B':
-        case 'C':
-            m = Motor[Cmd - 'A'];
-            m->target = GetValue();
-            if (m->invert)
-            {
-                m->target = INV(m->target);
-            }
-            if (m->scale)
-            {
-                m->target = ((long(m->target - NEUTRAL_POS) * m->scale) / 100) + NEUTRAL_POS;
-            }
-            m->target = constrain(m->target, m->clipMin, m->clipMax);
-            LastComm = millis();
-            break;
-        case 'D':
-        case 'E':
-        case 'F':
-            Motor[Cmd - 'D']->kp_x100 = GetValue();
-            break;
-        case 'G':
-        case 'H':
-        case 'I':
-            Motor[Cmd - 'G']->ki_x100 = GetValue();
-            break;
-        case 'J':
-        case 'K':
-        case 'L':
-            Motor[Cmd - 'J']->kd_x100 = GetValue();
-            break;
-        case 'M':
-        case 'N':
-        case 'O':
-            Motor[Cmd - 'M']->ks = GetValue();
-            break;
-        case 'P':
-        case 'Q':
-        case 'R':
-            m = Motor[Cmd - 'P'];
-            GetTwoValues(m->pwmMin, m->pwmMax);
-            break;
-        case 'S':
-        case 'T':
-        case 'U':
-            m = Motor[Cmd - 'S'];
-            GetTwoValues(m->cutoffMin, m->clipMin);
-            m->cutoffMax = INV(m->cutoffMin);
-            m->clipMax = INV(m->clipMin);
-            break;
-        case 'V':
-        case 'W':
-        case 'X':
-            m = Motor[Cmd - 'V'];
-            GetTwoValues(m->deadzone, m->pwmRev);
-            break;
-        case 'Z':
-            PIDProcessDivider = constrain(RxBuffer[1], 1, 10); // second byte not yet used
-            break;
-        case '~':
-            GetTwoValues(Timer1FreqkHz, Timer2FreqkHz);
-            InitialisePWMTimer1(Timer1FreqkHz);
-            InitialisePWMTimer2(Timer2FreqkHz);
-            break;
-        case 'm':
-            if (RxBuffer[1] == 'o')
-            {
-                Cmd = RxBuffer[2];
-                if (Cmd >= '1' && Cmd <= '3')   // Monitor the given motor (auto sends position and feedback data to host
-                {
-                    SerialFeedbackEnabled = Cmd - '1' + 1;
-                }
-                else if (Cmd == '0')   // Switch off auto monitoring data feedback
-                {
-                    SerialFeedbackEnabled = 0;
-                }
-            }
-            break;
-        case 'r':
-            if (RxBuffer[1] == 'd')      // rd - Read a value from the ArduinoPID - next byte identifies value to read
-            {
-                SendResponse(RxBuffer[2]);
-            }
-            break;
-        case 's':
-            if (RxBuffer[1] == 'a' && RxBuffer[2] == 'v')   // Save all settings to EEPROM
-            {
-                WriteEEPROM();
-            }
-            break;
-        case 'v':
-            if (RxBuffer[1] == 'e' && RxBuffer[2] == 'r')   // Send back the SMC3 software version
-            {
-                SendValue('v', SOFTWARE_VERSION);
-            }
-#ifdef DOFR_BOX
-            else if (RxBuffer[1] == '0' && RxBuffer[2] == '0')   // Send back the DOFReality software version
-            {
-                Serial.println(DOFR_VERSION);
-            }
-            else if (RxBuffer[1] == 'm' && RxBuffer[2] == 'd')   // Send back the DOFReality model code
-            {
-                SendTwoValues('v', 'm', char(DOFR_MODEL));
-            }
-            else if (RxBuffer[1] == '6' && RxBuffer[2] == 'd')   // Send back the DOFReality control box number
-            {
-                SendValue('v', DOFR_BOX);
-            }
-#endif
-            break;
-        case 'e':
-            if (RxBuffer[1] == 'n')
-            {
-                Cmd = RxBuffer[2];
-                if (Cmd == 'a')   // Enable all motors
-                {
-                    Motor1.disabled = false;
-                    Motor2.disabled = false;
-                    Motor3.disabled = false;
-#ifdef MODE2    //  IB-2
-                    ClrBit(OutputPort, Motor1.enaPinB);
-                    ClrBit(OutputPort, Motor2.enaPinB);
-                    ClrBit(OutputPort, Motor3.enaPinB);
-                    PORTD = OutputPort;
-                    SetBit(OutputPort, Motor1.enaPinB);
-                    SetBit(OutputPort, Motor2.enaPinB);
-                    SetBit(OutputPort, Motor3.enaPinB);
-                    PORTD = OutputPort;
-#endif
-                }
-                else if (Cmd >= '1' && Cmd <= '3')   // Enable the given motor
-                {
-                    m = Motor[Cmd - '1'];
-                    m->disabled = false;
-#ifdef MODE2    // IB-2
-                    ClrBit(OutputPort, m->enaPinB);
-                    PORTD = OutputPort;
-                    SetBit(OutputPort, m->enaPinB);
-                    PORTD = OutputPort;
-#endif
-                }
-            }
-            break;
-    }
-}
-
-//****************************************************************************************************************
-//    Send command response
-//
-//****************************************************************************************************************
-
-void SendResponse(unsigned int Cmd)
-{
-    MotorData *m;
-    switch (Cmd)
-    {
-        case 'A':
-        case 'B':
-        case 'C':
-            m = Motor[Cmd - 'A'];
-            SendTwoValues(Cmd, (m->invert ? INV(m->feedback) : m->feedback) / 4, (m->invert ? INV(m->target) : m->target) / 4);
-            break;
-        case 'a':
-        case 'b':
-        case 'c':
-            SendTwoValues(Cmd, PIDProcessDivider * 16 + Motor1.disabled + (Motor2.disabled * 2) + (Motor3.disabled * 4), constrain(Motor[Cmd - 'a']->pwmOut, 0, 255));
-            break;
-        case 'D':
-        case 'E':
-        case 'F':
-            SendValue(Cmd, Motor[Cmd - 'D']->kp_x100);
-            break;
-        case 'G':
-        case 'H':
-        case 'I':
-            SendValue(Cmd, Motor[Cmd - 'G']->ki_x100);
-            break;
-        case 'J':
-        case 'K':
-        case 'L':
-            SendValue(Cmd, Motor[Cmd - 'J']->kd_x100);
-            break;
-        case 'M':
-        case 'N':
-        case 'O':
-            SendValue(Cmd, Motor[Cmd - 'M']->ks);
-            break;
-        case 'P':
-        case 'Q':
-        case 'R':
-            m = Motor[Cmd - 'P'];
-            SendTwoValues(Cmd, m->pwmMin, m->pwmMax);
-            break;
-        case 'S':
-        case 'T':
-        case 'U':
-            m = Motor[Cmd - 'S'];
-            SendTwoValues(Cmd, m->cutoffMin, m->clipMin);
-            break;
-        case 'V':
-        case 'W':
-        case 'X':
-            m = Motor[Cmd - 'V'];
-            SendTwoValues(Cmd, m->deadzone, m->pwmRev);
-            break;
-        case 'Y':
-            SendTwoValues(Cmd, PIDProcessDivider * 16 + Motor1.disabled + (Motor2.disabled * 2) + (Motor3.disabled * 4), 0);  // Second byte not yet used
-            break;
-        case 'Z':
-            SendValue(Cmd, DeltaLoopCount());
-            break;
-        case '~':
-            SendTwoValues(Cmd, Timer1FreqkHz, Timer2FreqkHz);  // PWM Frequencies to set
-            break;
-    }
-}
-
-//****************************************************************************************************************
-//    Set the Motor output pins to drive the motor in required direction and speed
-//
-//****************************************************************************************************************
-
-void SetOutputsMotor(MotorData &m)
-{
-    if (m.feedback > m.clipMax && m.pwmRev != 0)
-    {
-        m.pwmOut = m.pwmRev;
-        SetDir(m, BACKWARD);
-        SetPwm(m, m.pwmRev, false);
-    }
-    else if (m.feedback < m.clipMin && m.pwmRev != 0)
-    {
-        m.pwmOut = m.pwmRev;
-        SetDir(m, FORWARD);
-        SetPwm(m, 255 - m.pwmRev, true); // MODE2 IBT-2 Safety
-    }
-    else if (abs(m.target - m.feedback) > m.deadzone)
-    {
-        if (m.pwmOut >= 0)
+        // coming back after a safety stop: stay here and soft start, do not jump to the game position
+        m.disabled = false;
+        m.outsideCount = 0;
+        m.stallDirection = 0;
+        m.cumError = 0;
+        for (byte i = 0; i < MOTORS_USED; i++)
         {
-            // Drive Motor Forward
-            m.pwmOut = min(m.pwmOut + m.pwmMin, m.pwmMax);
-            SetDir(m, FORWARD);
-            SetPwm(m, 255 - m.pwmOut, true); // MODE2 IBT-2 Safety
+            StartMove(Motor[i], Hold);
         }
-        else
+        digitalWrite(LED_BUILTIN, LOW);
+    }
+    EnableBridge(Index);
+}
+
+// Returns false if this motor must not be driven
+
+bool MotorIsSafe(MotorData &m)
+{
+    // Outside Max Limits, or pot disconnected
+
+    if (m.potFault || m.feedback > m.cutoffMax || m.feedback < m.cutoffMin)
+    {
+        if (++m.outsideCount >= LIMIT_SAMPLES)
         {
-            // Drive Motor Backwards
-            m.pwmOut = min(abs(m.pwmOut) + m.pwmMin, m.pwmMax);
-            SetDir(m, BACKWARD);
-            SetPwm(m, m.pwmOut, false);
+            return false;
         }
     }
     else
     {
-        // Brake Motor
-        ClrBit(OutputPort, m.enaPinA);
-        m.pwmOut = m.pwmMin;
-        SetPwm(m, 0, false);
+        m.outsideCount = 0;
     }
-    PORTD = OutputPort;
+
+    // Full power but no movement in that direction: blocked lever, slipping pot or reversed wiring
+
+    int Direction = 0;
+    if (abs(m.drive) >= STALL_MIN_PWM && abs(m.drive) >= m.pwmMax)
+    {
+        Direction = (m.drive > 0) ? 1 : -1;
+    }
+
+    unsigned int Now = millis();
+    int Position = m.lastSum / SPEED_CYCLES;      // average over 8 ms, so pot noise does not look like movement
+    int Progress = (Position - m.stallPosition) * Direction;
+    if (Direction == 0 || Direction != m.stallDirection || Progress > STALL_MOVE)
+    {
+        m.stallDirection = Direction;
+        m.stallPosition = Position;
+        m.stallStart = Now;
+    }
+    else if (Now - m.stallStart > STALL_MS)
+    {
+        return false;
+    }
+    else if (Progress < 0)
+    {
+        m.stallPosition = Position;               // still slowing down after a reversal: measure from here
+    }
+
+    return true;
 }
+
 
 //****************************************************************************************************************
-//    Check and update the motor drive
-//
+//    PID and motor output
 //****************************************************************************************************************
 
-int GetFeedback(MotorData &m)
+int CalcPid(MotorData &m)
 {
-    int Feedback = analogRead(m.feedbackPin);
-    if (m.reverse)
-    {
-        Feedback = INV(Feedback);
-    }
-    return Feedback;
-}
+    int Error = m.setpoint - m.feedback;
 
-void CheckMotor(MotorData &m)
-{
-    m.feedback = GetFeedback(m);
-    if (m.feedback > m.cutoffMax || m.feedback < m.cutoffMin)
-    {
-        DisableMotor(m);
-    }
-    m.pwmOut = CalcMotorPID(m);
-    if (!m.disabled)
-    {
-        SetOutputsMotor(m);
-    }
-    else
-    {
-        m.pwmOut = 0;
-    }
-}
-
-//****************************************************************************************************************
-//    Soft start/stop
-//
-//****************************************************************************************************************
-
-void StartAdaptation()
-{
-    AdaptationStart = millis();
-    AdaptationFactor = ADAPTATION_RES;
-}
-
-void CalcAdaptationFactor()
-{
-    long Delta = millis() - AdaptationStart;
-    if (Delta < ADAPTATION_TIME)
-    {
-        AdaptationFactor = ADAPTATION_RES - Delta * ADAPTATION_RES / ADAPTATION_TIME;
-    }
-    else
-    {
-        AdaptationFactor = 0;
-    }
-}
-
-int AdaptedTarget(int From, int To)
-{
-    return From + long(To - From) * (ADAPTATION_RES - AdaptationFactor) / ADAPTATION_RES;
-}
-
-int CalcAdaptedTarget(MotorData &m)
-{
-    switch (State)
-    {
-        case Synced:
-            return m.target;
-        case Idle:
-            return m.idle;
-        case ToIdle:
-            return AdaptedTarget(m.feedback, m.idle);
-        case ToNeutral:
-            return AdaptedTarget(m.feedback, NEUTRAL_POS);
-        case Adapting:
-            return AdaptedTarget(NEUTRAL_POS, m.target);
-        default:
-            return NEUTRAL_POS;
-    }
-}
-
-void CheckState()
-{
-    // Remember what the state was before we check for changes
-    States OldState = State;
-
-    if (State == Synced)
-    {
-        if (millis() - LastComm > COMM_LOST_TIME)
-        {
-            State = ToIdle;
-            StartAdaptation();
-        }
-    }
-    else if (State == Idle)
-    {
-        if (LastComm > 0 && millis() - LastComm < COMM_BACK_TIME)
-        {
-            State = ToNeutral;
-            StartAdaptation();
-        }
-    }
-    else
-    {
-        CalcAdaptationFactor();
-        if (AdaptationFactor == 0)
-        {
-            switch (State)
-            {
-                case ToIdle:
-                {
-                    State = Idle;
-                    break;
-                }
-                case ToNeutral:
-                {
-                    State = Adapting;
-                    StartAdaptation();
-                    break;
-                }
-                case Adapting:
-                {
-                    State = Synced;
-                    StartAdaptation();
-                    break;
-                }
-            }
-        }
-    }
-
-    // Trigger the 10-second Sequential Soft Start if we just left the Idle state
-    if (OldState == Idle && State != Idle) {
-        softStartStartTime = millis();
-        softStartActive = true;
-    }
-    
-    // Reset the flag if the rig is turned off
-    if (State == Idle) {
-        softStartActive = false;
-    }
-}
-
-//****************************************************************************************************************
-//    Calculate the motor PID output
-//****************************************************************************************************************
-
-int CalcMotorPID(MotorData &m)
-{
-    int Error = CalcAdaptedTarget(m) - m.feedback;
-    if (abs(Error) <= m.deadzone)
+    if (abs(Error) <= m.deadZone)
     {
         m.cumError = 0;
     }
     else
     {
-        m.cumError += Error;
-        m.cumError = constrain(m.cumError, -RESOLUTION, RESOLUTION);
+        m.cumError = constrain(m.cumError + Error, -1024, 1024);
     }
 
-    long pTerm_x100 = m.kp_x100 * (long)Error; 
-    long iTerm_x100 = (m.ki_x100 * (long)m.cumError);
-
-    m.kdCounter++;
-    if (m.kdCounter >= m.ks) 
+    if (++m.ksCount >= m.ks)
     {
-        int DeltaPosition = m.feedback - m.lastPos;
-        m.lastPos = m.feedback;
-        m.dTerm_x100 = m.kd_x100 * (long)DeltaPosition;
-        m.kdCounter = 0;
+        m.dTerm = (long)m.kd * (m.feedback - m.lastPosition);
+        m.lastPosition = m.feedback;
+        m.ksCount = 0;
     }
 
-    return constrain((pTerm_x100 + iTerm_x100 - m.dTerm_x100) >> PowerScale, -255, 255);
+    long Result = (long)m.kp * Error + (long)m.ki * m.cumError - m.dTerm;
+    Result >>= (m.state == Hold && NoData) ? 9 : 7;              // /128, or /512 to hold with low power
+    return constrain(Result, -255, 255);
 }
 
-//****************************************************************************************************************
-//    Disable the Motors - ie put the brakes on
-//****************************************************************************************************************
+// More power is added in steps of SLEW_STEP. Less power is applied at once, and a reversal goes through
+// braking first, so the motor slows down before it is driven the other way.
 
-void DisableMotor(MotorData &m)
+int LimitSlew(int Last, int Wanted)
 {
-    m.disabled = true;
-    ClrBit(OutputPort, m.enaPinA);
-    ClrBit(OutputPort, m.enaPinB);
-    PORTD = OutputPort;
-    SetPwm(m, 0, false);
-}
-
-void TogglePin()
-{
-   static int PinOut = 0;
-   PinOut = 1 - PinOut;
-   digitalWrite(DEBUG_PIN, PinOut);
-}
-
-//****************************************************************************************************************
-//    Toggle the builtin LED
-//****************************************************************************************************************
-
-void ToggleLed()
-{
-    static unsigned long LedTimeout = 0;
-    static int LedState = 0;
-    if (millis() > LedTimeout)
+    if ((Last > 0 && Wanted < 0) || (Last < 0 && Wanted > 0))
     {
-        LedState = 1 - LedState;
-        digitalWrite(LED_BUILTIN, LedState);
-        LedTimeout += LED_BLINK_TIME;
+        Last = 0;
     }
+    if (Wanted > 0)
+    {
+        return min(Wanted, Last + SLEW_STEP);
+    }
+    return max(Wanted, Last - SLEW_STEP);
 }
 
-//****************************************************************************************************************
-//    Arduino serial event function called if data is available
-//****************************************************************************************************************
+// How far the lever will move during the next BRAKE_AHEAD x 8 ms if it keeps its present speed.
+// A heavy rig cannot stop at once, so braking has to begin before Clip Input is reached.
+// The speed comes from the average position in two 8 ms blocks, which removes the pot noise.
 
-void serialEvent()
+void UpdateLookAhead(MotorData &m)
 {
-    static int BufferEnd = -1;
-    while (Serial.available())
+    m.speedSum += m.feedback;
+    if (++m.speedCount < SPEED_CYCLES)
     {
-        unsigned int RxByte = Serial.read();
-        if (BufferEnd == -1)
+        return;
+    }
+    int Movement = (long)(m.speedSum - m.lastSum) * BRAKE_AHEAD / SPEED_CYCLES;
+    m.ahead = (abs(Movement) >= BRAKE_MIN_MOVE) ? Movement : 0;
+    m.lastSum = m.speedSum;
+    m.speedSum = 0;
+    m.speedCount = 0;
+}
+
+// How far the lever is past Clip Input, or will be shortly: above 0 = too high, below 0 = too low, 0 = fine
+
+int PastClip(MotorData &m)
+{
+    if (m.state != Running || m.pwmRev == 0)
+    {
+        return 0;
+    }
+    int Highest = max(m.feedback, m.feedback + m.ahead);
+    int Lowest = min(m.feedback, m.feedback + m.ahead);
+    if (Highest > m.clipMax)
+    {
+        return Highest - m.clipMax;
+    }
+    if (Lowest < m.clipMin)
+    {
+        return Lowest - m.clipMin;
+    }
+    return 0;
+}
+
+void ControlMotor(byte Index)
+{
+    MotorData &m = Motor[Index];
+    int Pid = CalcPid(m);
+
+    if (m.disabled)
+    {
+        return;
+    }
+    if (!MotorIsSafe(m))
+    {
+        SafetyStop();
+        return;
+    }
+
+    UpdateLookAhead(m);
+    int Past = PastClip(m);
+    int Distance = abs(m.setpoint - m.feedback);
+    int Wanted = 0;                               // inside the deadzone: brake
+
+    if (Past != 0)
+    {
+        int Push = min(m.pwmMin + min(abs(Past), 25) * BRAKE_GAIN, m.pwmRev);
+        Wanted = (Past > 0) ? -Push : Push;       // push back, harder when further past
+    }
+    else if (Distance > m.deadZone)
+    {
+        // PWMmin overcomes friction. Close to the target it is reduced: switching it on and off makes the motor buzz.
+        int Friction = (Distance < FRICTION_RAMP) ? m.pwmMin * Distance / FRICTION_RAMP : m.pwmMin;
+
+        if (Pid >= 0)
         {
-            if (RxByte != START_BYTE)
-            {
-                ErrorCount++;
-            }
-            else
-            {
-                BufferEnd = 0;
-            }
+            Wanted = min(Pid + Friction, m.pwmMax);
         }
         else
         {
-            RxBuffer[BufferEnd] = RxByte;
-            BufferEnd++;
-            if (BufferEnd > 3)
+            Wanted = -min(Friction - Pid, m.pwmMax);
+        }
+    }
+
+    SetDrive(Index, LimitSlew(m.drive, Wanted));
+}
+
+
+//****************************************************************************************************************
+//    Settings in EEPROM
+//****************************************************************************************************************
+
+void SetLimits(MotorData &m, int Cutoff, int Clip)
+{
+    m.cutoffMin = Cutoff;
+    m.cutoffMax = MAX_POS - Cutoff;
+    m.clipMin = Clip;
+    m.clipMax = MAX_POS - Clip;
+}
+
+void ImageWord(byte Address, int Value)
+{
+    SaveImage[Address] = highByte(Value);
+    SaveImage[Address + 1] = lowByte(Value);
+}
+
+int ReadWord(byte Address)
+{
+    byte High = EEPROM.read(Address);
+    byte Low = EEPROM.read(Address + 1);
+    return word(High, Low);
+}
+
+// Take a copy of the settings now. WriteSettings() stores it one byte at a time, so the motors never wait for it.
+
+void SaveSettings()
+{
+    for (byte i = 0; i < EEPROM_SIZE; i++)
+    {
+        SaveImage[i] = EEPROM.read(i);            // keeps the unused bytes as they are
+    }
+
+    SaveImage[0] = EEPROM_MARKER;
+    for (byte i = 0; i < 3; i++)
+    {
+        MotorData &m = Motor[i];
+        SaveImage[AdrCutoff[i]]   = m.cutoffMin;
+        SaveImage[AdrClip[i]]     = m.clipMin;
+        SaveImage[AdrDeadZone[i]] = m.deadZone;
+        ImageWord(AdrKp[i], m.kp);
+        ImageWord(AdrKi[i], m.ki);
+        ImageWord(AdrKd[i], m.kd);
+        ImageWord(AdrKs[i], m.ks);
+        SaveImage[AdrPwmMin[i]]   = m.pwmMin;
+        SaveImage[AdrPwmMax[i]]   = m.pwmMax;
+        SaveImage[AdrPwmRev[i]]   = m.pwmRev;
+    }
+    SaveImage[ADR_DIVIDER] = PidDivider;
+    SaveImage[ADR_FREQ1]   = Timer1FreqKHz;
+    SaveImage[ADR_FREQ2]   = Timer2FreqKHz;
+    SavePosition = 0;
+}
+
+void WriteSettings()
+{
+    if (SavePosition < EEPROM_SIZE && eeprom_is_ready())
+    {
+        EEPROM.update(SavePosition, SaveImage[SavePosition]);
+        SavePosition++;
+    }
+}
+
+// Used only on a new Arduino with nothing saved: the settings of this rig after the test of 22 Dec 2026
+
+void DefaultSettings()
+{
+    for (byte i = 0; i < 3; i++)
+    {
+        MotorData &m = Motor[i];
+        m.deadZone = 1;
+        m.kp = 144;
+        m.ki = 3;
+        m.kd = 13;
+        m.ks = 20;
+        m.pwmMin = 20;
+        m.pwmMax = 194;
+        m.pwmRev = 164;
+    }
+    SetLimits(Motor[0], 166, 219);
+    SetLimits(Motor[1], 144, 228);
+    SetLimits(Motor[2], 166, 228);
+}
+
+void LoadSettings()
+{
+    if (EEPROM.read(0) != EEPROM_MARKER)
+    {
+        DefaultSettings();
+        SaveSettings();
+        return;
+    }
+
+    for (byte i = 0; i < 3; i++)
+    {
+        MotorData &m = Motor[i];
+        SetLimits(m, EEPROM.read(AdrCutoff[i]), EEPROM.read(AdrClip[i]));
+        m.deadZone = EEPROM.read(AdrDeadZone[i]);
+        m.kp = ReadWord(AdrKp[i]);
+        m.ki = ReadWord(AdrKi[i]);
+        m.kd = ReadWord(AdrKd[i]);
+        m.ks = ReadWord(AdrKs[i]);
+        m.pwmMin = EEPROM.read(AdrPwmMin[i]);
+        m.pwmMax = EEPROM.read(AdrPwmMax[i]);
+        m.pwmRev = EEPROM.read(AdrPwmRev[i]);
+    }
+    PidDivider = constrain(EEPROM.read(ADR_DIVIDER), 1, 10);
+    Timer1FreqKHz = EEPROM.read(ADR_FREQ1);
+    Timer2FreqKHz = EEPROM.read(ADR_FREQ2);
+}
+
+
+//****************************************************************************************************************
+//    Serial commands
+//****************************************************************************************************************
+
+void SendTwoValues(byte Id, byte v1, byte v2)
+{
+    byte Packet[5] = { START_BYTE, Id, v1, v2, END_BYTE };
+    Serial.write(Packet, 5);
+}
+
+void SendValue(byte Id, int Value)
+{
+    SendTwoValues(Id, highByte(Value), lowByte(Value));
+}
+
+byte StatusByte()
+{
+    return PidDivider * 16 + Motor[0].disabled + Motor[1].disabled * 2 + Motor[2].disabled * 4;
+}
+
+void SendPosition(byte Index)       // the target shown is the one the motor follows, including soft start and parking
+{
+    SendTwoValues('A' + Index, Motor[Index].feedback / 4, Motor[Index].setpoint / 4);
+}
+
+void SendPower(byte Index)
+{
+    SendTwoValues('a' + Index, StatusByte(), abs(Motor[Index].drive));
+}
+
+int CyclesSinceLastRequest()
+{
+    unsigned long Delta = LoopCount - LastCount;
+    if (LastCount == 0 || Delta > 32000)
+    {
+        Delta = 0;
+    }
+    LastCount = LoopCount;
+    return Delta;
+}
+
+void SendResponse(byte Item)
+{
+    if (Item >= 'A' && Item <= 'X')
+    {
+        byte Index = (Item - 'A') % 3;
+        MotorData &m = Motor[Index];
+
+        switch ((Item - 'A') / 3)
+        {
+            case 0: SendPosition(Index);                          break;    // A B C
+            case 1: SendValue(Item, m.kp);                        break;    // D E F
+            case 2: SendValue(Item, m.ki);                        break;    // G H I
+            case 3: SendValue(Item, m.kd);                        break;    // J K L
+            case 4: SendValue(Item, m.ks);                        break;    // M N O
+            case 5: SendTwoValues(Item, m.pwmMin, m.pwmMax);      break;    // P Q R
+            case 6: SendTwoValues(Item, m.cutoffMin, m.clipMin);  break;    // S T U
+            case 7: SendTwoValues(Item, m.deadZone, m.pwmRev);    break;    // V W X
+        }
+        return;
+    }
+
+    switch (Item)
+    {
+        case 'a':
+        case 'b':
+        case 'c': SendPower(Item - 'a');                                  break;
+        case 'Y': SendTwoValues('Y', StatusByte(), 0);                    break;
+        case 'Z': SendValue('Z', CyclesSinceLastRequest());               break;
+        case '~': SendTwoValues('~', Timer1FreqKHz, Timer2FreqKHz);       break;
+    }
+}
+
+void SetTarget(byte Index, int Position)
+{
+    MotorData &m = Motor[Index];
+    m.target = constrain(Position, m.clipMin, m.clipMax);
+    m.newPosition = true;
+}
+
+void ParseCommand(byte Cmd, byte v1, byte v2)
+{
+    int Value = word(v1, v2);
+
+    LastPacket = millis();
+
+    if (Cmd >= 'A' && Cmd <= 'X')
+    {
+        byte Index = (Cmd - 'A') % 3;
+        MotorData &m = Motor[Index];
+
+        switch ((Cmd - 'A') / 3)
+        {
+            case 0: SetTarget(Index, Value);            break;    // A B C
+            case 1: m.kp = Value;                       break;    // D E F
+            case 2: m.ki = Value;                       break;    // G H I
+            case 3: m.kd = Value;                       break;    // J K L
+            case 4: m.ks = Value;                       break;    // M N O
+            case 5: m.pwmMin = v1; m.pwmMax = v2;       break;    // P Q R
+            case 6: SetLimits(m, v1, v2);               break;    // S T U
+            case 7: m.deadZone = v1; m.pwmRev = v2;     break;    // V W X
+        }
+        return;
+    }
+
+    switch (Cmd)
+    {
+        case 'Z':
+            PidDivider = constrain(v1, 1, 10);
+            break;
+
+        case '~':
+            SetPwmFrequencies(v1, v2);
+            break;
+
+        case 'm':
+            if (v1 == 'o' && v2 >= '0' && v2 <= '3')
             {
-                if (RxByte == END_BYTE)
+                MonitorMotor = v2 - '0';
+            }
+            break;
+
+        case 'r':
+            if (v1 == 'd')
+            {
+                SendResponse(v2);
+            }
+            break;
+
+        case 's':
+            if (v1 == 'a' && v2 == 'v')
+            {
+                SaveSettings();
+            }
+            break;
+
+        case 'v':
+            if (v1 == 'e' && v2 == 'r')
+            {
+                SendValue('v', SOFTWARE_VERSION);
+            }
+            break;
+
+        case 'e':
+            if (v1 == 'n' && v2 == 'a')
+            {
+                for (byte i = 0; i < MOTORS_USED; i++)
                 {
-                    ParseCommand();
+                    EnableMotor(i);
                 }
-                else
+            }
+            else if (v1 == 'n' && v2 >= '1' && v2 <= '3')
+            {
+                EnableMotor(v2 - '1');
+            }
+            break;
+    }
+}
+
+void CheckSerial()
+{
+    static byte Buffer[4];
+    static byte Count = 0;
+    static bool InPacket = false;
+
+    while (Serial.available())
+    {
+        byte Received = Serial.read();
+
+        if (!InPacket)
+        {
+            InPacket = (Received == START_BYTE);
+            Count = 0;
+        }
+        else
+        {
+            Buffer[Count++] = Received;
+            if (Count == 4)
+            {
+                InPacket = false;
+                if (Received == END_BYTE)
                 {
-                    ErrorCount++;
+                    ParseCommand(Buffer[0], Buffer[1], Buffer[2]);
                 }
-                BufferEnd = -1;
             }
         }
     }
 }
 
+
 //****************************************************************************************************************
-//    Arduino setup subroutine called at startup/reset
+//    Setup
 //****************************************************************************************************************
 
 void setup()
 {
-    InitMotor(Motor1, 0);
-    InitMotor(Motor2, 1);
-    InitMotor(Motor3, 2);
+    MCUSR = 0;                                    // needed to switch the watchdog off after a watchdog restart
+    wdt_disable();
 
-    ReadEEPROM();
-
+    LoadSettings();
     Serial.begin(BAUD_RATE);
-    OutputPort = PORTD;
-    DisableMotor(Motor1);
-    DisableMotor(Motor2);
-    DisableMotor(Motor3);
 
-    InitialisePWMTimer1(Timer1FreqkHz);
-    InitialisePWMTimer2(Timer2FreqkHz);
-
-    // set analogue prescale to 16
-    sbi(ADCSRA, ADPS2);
-    cbi(ADCSRA, ADPS1);
-    cbi(ADCSRA, ADPS0);
-
-    // Enable all motors
-    Motor1.disabled = false;
-    Motor2.disabled = false;
-    Motor3.disabled = false;
-
-#ifdef MODE2
-    // Reset IBT-2
-    ClrBit(OutputPort, Motor1.enaPinB);
-    ClrBit(OutputPort, Motor2.enaPinB);
-    ClrBit(OutputPort, Motor3.enaPinB);
-    PORTD = OutputPort;
-    SetBit(OutputPort, Motor1.enaPinB);
-    SetBit(OutputPort, Motor2.enaPinB);
-    SetBit(OutputPort, Motor3.enaPinB);
-    PORTD = OutputPort;
-#endif
-
-    pinMode(LED_BUILTIN, OUTPUT);
+    for (byte i = 0; i < 3; i++)
+    {
+        digitalWrite(PinEnb[i], LOW);             // bridges off
+        digitalWrite(PinEna[i], LOW);
+        digitalWrite(PinPwm[i], LOW);
+        pinMode(PinEnb[i], OUTPUT);
+        pinMode(PinEna[i], OUTPUT);
+        pinMode(PinPwm[i], OUTPUT);
+        Motor[i].disabled = true;
+    }
     pinMode(DEBUG_PIN, OUTPUT);
+    pinMode(LED_BUILTIN, OUTPUT);
+    digitalWrite(LED_BUILTIN, LOW);
+
+    SetPwmFrequencies(Timer1FreqKHz, Timer2FreqKHz);
+
+    ADCSRA = (ADCSRA & 0b11111000) | 0b100;       // faster analogue readings: prescaler 16
+
+    // The position at power up is the rest position: hold it, and come back to it when parking
+
+    for (byte i = 0; i < 3; i++)
+    {
+        MotorData &m = Motor[i];
+        ReadFeedback(i);                          // the first reading can be off, so it is not used
+        ReadFeedback(i);
+        m.home = m.target = m.setpoint = m.moveFrom = m.lastPosition = m.feedback;
+        m.lastSum = m.feedback * SPEED_CYCLES;
+    }
+
+    LastPacket = millis();
+    for (byte i = 0; i < MOTORS_USED; i++)
+    {
+        Motor[i].disabled = false;
+        EnableBridge(i);
+    }
+
+    wdt_enable(WDTO_120MS);
 }
 
+
 //****************************************************************************************************************
-//    Main Arduino Program Loop
+//    Main loop
 //****************************************************************************************************************
 
 void loop()
 {
-    // Wait until its time and then update PID calcs
+    static unsigned long LastCycle = 0;
+    static byte DividerCount = 0;
+    static byte MonitorCount = 0;
 
-    static unsigned long TimesUp = 0;
-    while (micros() < TimesUp) { ; }
-    TimesUp = micros() + PROCESS_PERIOD_uS;
+    // Wait for the next cycle. Written this way it also works when micros() starts again from 0 every 71 minutes.
 
-    static int PIDProcessCounter = 0;
-    if (++PIDProcessCounter >= PIDProcessDivider)
+    while (micros() - LastCycle < PID_PERIOD_US) { ; }
+    LastCycle += PID_PERIOD_US;
+    if (micros() - LastCycle > 4 * PID_PERIOD_US)
     {
-        CheckState();
-        CheckMotor(Motor1);
-        CheckMotor(Motor2);
-        CheckMotor(Motor3);
-        LoopCount++;
-        PIDProcessCounter = 0;
+        LastCycle = micros();                     // too far behind: do not try to catch up
     }
 
-    static int SerialFeedbackCounter = 0;
-    if (++SerialFeedbackCounter >= 80)
+    wdt_reset();
+    PINB = _BV(0);                                // toggle pin 8 (DEBUG_PIN)
+
+    if (++DividerCount >= PidDivider)
     {
-        if (SerialFeedbackEnabled >= 1 && SerialFeedbackEnabled <= 3) 
+        DividerCount = 0;
+        NoData = (millis() - LastPacket > PARK_DELAY_MS);
+        for (byte i = 0; i < MOTORS_USED; i++)
         {
-            MotorData *m = Motor[SerialFeedbackEnabled - 1];
-            SendTwoValues('A' + SerialFeedbackEnabled - 1, (m->invert ? INV(m->feedback) : m->feedback) / 4, (m->invert ? INV(m->target) : m->target) / 4);
-            SendTwoValues('a' + SerialFeedbackEnabled - 1, PIDProcessDivider * 16 + Motor1.disabled + (Motor2.disabled * 2) + (Motor3.disabled * 4), constrain(m->pwmOut, 0, 255));
+            ReadFeedback(i);
+            UpdateState(Motor[i]);
+            ControlMotor(i);
         }
-        SerialFeedbackCounter = 0;
+        LoopCount++;
     }
 
-    PowerScale = (State == Idle) ? 9 : 7;
+    CheckSerial();
+    WriteSettings();
 
-    TogglePin();
-    ToggleLed();
+    if (++MonitorCount >= MONITOR_CYCLES)
+    {
+        MonitorCount = 0;
+        if (MonitorMotor > 0)
+        {
+            SendPosition(MonitorMotor - 1);
+            SendPower(MonitorMotor - 1);
+        }
+    }
 }
