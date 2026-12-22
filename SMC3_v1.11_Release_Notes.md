@@ -51,7 +51,7 @@ Nobody on the rig, and a hand on the 24V switch.
 
 ## How it was tested
 
-The compiled firmware ran in an ATmega328P emulator, together with a simple model of the motors, the load, keyway play, friction, pot noise and the frame stops. 1.10 was tested with too little pot noise, which is why the vibration was missed. The model is only approximate: use the numbers to compare versions. The first test of 1.11 on the real rig, on 22 December 2026, felt good: the vibration of 1.10 was gone.
+The compiled firmware ran in an ATmega328P emulator, together with a simple model of the motors, the load, keyway play, friction, pot noise and the frame stops. 1.10 was tested with too little pot noise, which is why the vibration was missed. The model is only approximate: use the numbers to compare versions. The first test of 1.11 on the real rig, on 22 December 2026, felt good: the vibration of 1.10 was gone. A run in Le Mans Ultimate the same evening also went well, with Ki set to 2.
 
 | Test | 1.00 | 1.10 | 1.11 |
 | :--- | :--- | :--- | :--- |

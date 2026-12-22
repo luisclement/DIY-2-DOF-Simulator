@@ -303,19 +303,26 @@ Max Limits / Clip Input: both are distances from the two ends of the range, so 2
 Fpwm = 20kHz: already above human hearing, and within the 25 kHz maximum of the BTS7960. 35kHz works but heats the drivers more.
 
 ### * My current working SMC3 profile:
-Latest as of 20260419:
-<img width="747" height="449" alt="image" src="https://github.com/user-attachments/assets/ce430350-07de-41cc-881a-2874d71d43c3" />
-
-Values set on 2026-12-22 with firmware 1.10 (they stay in the Arduino when 1.11 is loaded):
+Latest as of 2026-12-22, with firmware 1.11, tested with a run in Le Mans Ultimate:
 
 | Parameter | Motor 1 | Motor 2 |
 | :--- | :--- | :--- |
-| **Kp / Ki / Kd / Ks** | 144 / 3 / 13 / 20 | 144 / 3 / 13 / 20 |
+| **Kp / Ki / Kd / Ks** | 144 / 2 / 13 / 20 | 144 / 2 / 13 / 20 |
 | **PWMmin / PWMmax / PWMrev** | 20 / 194 / 164 | 20 / 194 / 164 |
 | **Max Limits** | 166 | 144 |
 | **Clip Input** | 219 | 228 |
 | **Deadzone** | 1 | 1 |
 | **Fpwm** | 25kHz | 25kHz |
+
+On a new Arduino the firmware starts with these same values, except Ki = 3: set Ki to 2 in the SMC3 Utility and press **Save**.
+
+Motor 1:
+
+<img width="747" alt="SMC3 Utility settings for motor 1" src="images/SMC3_settings_motor1_2026-12-22.png" />
+
+Motor 2:
+
+<img width="747" alt="SMC3 Utility settings for motor 2" src="images/SMC3_settings_motor2_2026-12-22.png" />
 
 ### 9. Setting Max Limits and Clip Input for your frame
 
